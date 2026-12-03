@@ -83,28 +83,190 @@ void layernorm_forward(float* out, float* mean, float* rstd,
     }
 }
 
-void matmul_forward(float* out,
-                    float* inp, float* weight, float* bias,
-                    int B, int T, int C, int OC) {
-    // most of the running time is spent here and in matmul_backward
-    // OC is short for "output channels"
-    // inp is (B,T,C), weight is (OC, C), bias is (OC)
-    // out will be (B,T,OC)
-    for (int b = 0; b < B; b++) {
-        for (int t = 0; t < T; t++) {
-            float* out_bt = out + b * T * OC + t * OC;
-            float* inp_bt = inp + b * T * C + t * C;
-            for (int o = 0; o < OC; o++) {
-                float val = (bias != NULL) ? bias[o] : 0.0f;
-                float* wrow = weight + o*C;
-                for (int i = 0; i < C; i++) {
-                    val += inp_bt[i] * wrow[i];
-                }
-                out_bt[o] = val;
+/* matmul-only optimization: persistent pthread workers + 4-token reuse.
+ * Existing thread.h supplies pthread declarations; thread-sync.h supplies
+ * mutex_t/cond_t and their operations. No OpenMP or header changes needed.
+ */
+#ifndef MATMUL_THREADS
+#define MATMUL_THREADS 4
+#endif
+#if MATMUL_THREADS < 1 || MATMUL_THREADS > 64
+#error "MATMUL_THREADS must be between 1 and 64"
+#endif
+
+typedef struct {
+    float *out;
+    const float *inp, *weight, *bias;
+    size_t rows;
+    int C, OC, nthreads;
+} MatmulJob;
+
+static struct {
+    mutex_t call_mutex;
+    mutex_t state_mutex;
+    cond_t work_ready;
+    cond_t work_done;
+    int initialized, stop, workers, pending;
+    unsigned long long generation;
+    pthread_t handles[MATMUL_THREADS];
+    int ids[MATMUL_THREADS];
+    MatmulJob job;
+} matmul_pool = {
+    .call_mutex = MUTEX_INIT(),
+    .state_mutex = MUTEX_INIT(),
+    .work_ready = COND_INIT(),
+    .work_done = COND_INIT()
+};
+
+/* Each participant owns a disjoint range of output channels, for all tokens. */
+static void matmul_compute(const MatmulJob *j, int id) {
+    size_t base = (size_t)j->OC / (size_t)j->nthreads;
+    size_t extra = (size_t)j->OC % (size_t)j->nthreads;
+    size_t begin = (size_t)id * base;
+    begin += (size_t)id < extra ? (size_t)id : extra;
+    size_t end = begin + base + ((size_t)id < extra ? 1 : 0);
+    size_t row = 0;
+
+    /* Reuse each weight across four token vectors. Each accumulator still
+     * visits input channels in exactly the original order, 0 .. C-1. */
+    for (; j->rows - row >= 4; row += 4) {
+        const float *x0 = j->inp + row * (size_t)j->C;
+        const float *x1 = x0 + j->C;
+        const float *x2 = x1 + j->C;
+        const float *x3 = x2 + j->C;
+        float *y0 = j->out + row * (size_t)j->OC;
+        float *y1 = y0 + j->OC;
+        float *y2 = y1 + j->OC;
+        float *y3 = y2 + j->OC;
+        for (size_t o = begin; o < end; o++) {
+            const float *w = j->weight + o * (size_t)j->C;
+            float v0 = j->bias ? j->bias[o] : 0.0f;
+            float v1 = v0, v2 = v0, v3 = v0;
+            for (int i = 0; i < j->C; i++) {
+                float wi = w[i];
+                v0 += x0[i] * wi;
+                v1 += x1[i] * wi;
+                v2 += x2[i] * wi;
+                v3 += x3[i] * wi;
             }
+            y0[o] = v0;
+            y1[o] = v1;
+            y2[o] = v2;
+            y3[o] = v3;
+        }
+    }
+    /* Handle 0--3 leftover tokens, including B*T < 4. */
+    for (; row < j->rows; row++) {
+        const float *x = j->inp + row * (size_t)j->C;
+        float *y = j->out + row * (size_t)j->OC;
+        for (size_t o = begin; o < end; o++) {
+            const float *w = j->weight + o * (size_t)j->C;
+            float v = j->bias ? j->bias[o] : 0.0f;
+            for (int i = 0; i < j->C; i++) {
+                v += x[i] * w[i];
+            }
+            y[o] = v;
         }
     }
 }
+
+static void *matmul_worker(void *arg) {
+    const int id = *(const int *)arg;
+    unsigned long long seen = 0;
+    mutex_lock(&matmul_pool.state_mutex);
+    for (;;) {
+        while (!matmul_pool.stop && seen == matmul_pool.generation) {
+            cond_wait(&matmul_pool.work_ready, &matmul_pool.state_mutex);
+        }
+        if (matmul_pool.stop) {
+            break;
+        }
+        MatmulJob job = matmul_pool.job;
+        seen = matmul_pool.generation;
+        mutex_unlock(&matmul_pool.state_mutex);
+        matmul_compute(&job, id);
+        mutex_lock(&matmul_pool.state_mutex);
+        if (--matmul_pool.pending == 0) {
+            cond_signal(&matmul_pool.work_done);
+        }
+    }
+    mutex_unlock(&matmul_pool.state_mutex);
+    return NULL;
+}
+
+static void matmul_shutdown(void) {
+    mutex_lock(&matmul_pool.call_mutex);
+    mutex_lock(&matmul_pool.state_mutex);
+    matmul_pool.stop = 1;
+    cond_broadcast(&matmul_pool.work_ready);
+    mutex_unlock(&matmul_pool.state_mutex);
+    for (int i = 0; i < matmul_pool.workers; i++) {
+        pthread_join(matmul_pool.handles[i], NULL);
+    }
+    mutex_unlock(&matmul_pool.call_mutex);
+}
+
+/* Called only while call_mutex is held. Partial creation falls back to fewer
+ * participants, including serial execution if no worker can be created. */
+static void matmul_initialize(void) {
+    if (matmul_pool.initialized) {
+        return;
+    }
+    matmul_pool.initialized = 1;
+    int requested = MATMUL_THREADS;
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (online > 0 && online < requested) {
+        requested = (int)online;
+    }
+    if (requested <= 1 || atexit(matmul_shutdown) != 0) {
+        return;
+    }
+    for (int i = 0; i < requested - 1; i++) {
+        matmul_pool.ids[i] = i + 1;
+        int rc = pthread_create(&matmul_pool.handles[i], NULL,
+                                matmul_worker, &matmul_pool.ids[i]);
+        if (rc != 0) {
+            break;
+        }
+        matmul_pool.workers++;
+    }
+}
+
+void matmul_forward(float* out,
+                    float* inp, float* weight, float* bias,
+                    int B, int T, int C, int OC) {
+    if (B <= 0 || T <= 0 || C < 0 || OC <= 0) {
+        return;
+    }
+    /* Serialize concurrent callers so one shared job is never overwritten. */
+    mutex_lock(&matmul_pool.call_mutex);
+    matmul_initialize();
+    MatmulJob job = {
+        .out = out, .inp = inp, .weight = weight, .bias = bias,
+        .rows = (size_t)B * (size_t)T,
+        .C = C, .OC = OC, .nthreads = matmul_pool.workers + 1
+    };
+    if (matmul_pool.workers == 0) {
+        matmul_compute(&job, 0);
+    } else {
+        mutex_lock(&matmul_pool.state_mutex);
+        matmul_pool.job = job;
+        matmul_pool.pending = matmul_pool.workers;
+        matmul_pool.generation++;
+        cond_broadcast(&matmul_pool.work_ready);
+        mutex_unlock(&matmul_pool.state_mutex);
+
+        /* The calling thread computes channel partition zero. */
+        matmul_compute(&job, 0);
+
+        mutex_lock(&matmul_pool.state_mutex);
+        while (matmul_pool.pending != 0) {
+            cond_wait(&matmul_pool.work_done, &matmul_pool.state_mutex);
+        }
+        mutex_unlock(&matmul_pool.state_mutex);
+    }
+    mutex_unlock(&matmul_pool.call_mutex);
+}   
 
 void attention_forward(float* out, float* preatt, float* att,
                        float* inp,
@@ -567,11 +729,24 @@ int main(int argc, char** argv) {
     gpt2_build_from_checkpoint(&model, "gpt2_124M.bin");
     const int n = 10;  // Token limit.
 
-    if (argc == 1) {
+    /* A normal invocation has a program name in argv[0]. This TestKit
+     * invokes main with token IDs starting at argv[0], without that name.
+     * Accept either layout when the first argument is a full integer. */
+    int first_token = 1;
+    if (argc > 0 && argv[0] != NULL) {
+        char *end;
+        (void)strtol(argv[0], &end, 10);
+        if (end != argv[0] && *end == '\0') {
+            first_token = 0;
+        }
+    }
+    int prompt_len = argc - first_token;
+
+    if (prompt_len < 1) {
         printf("Provide at least one token.\n");
         exit(1);
     }
-    if (argc > n) {
+    if (prompt_len >= n) {
         printf("Tow many tokens.\n");
         exit(1);
     }
@@ -579,14 +754,14 @@ int main(int argc, char** argv) {
     int tokens[n];
 
     for (int i = 0; i < n; i++) {
-        if (i + 1 < argc) {
-            tokens[i] = strtol(argv[i + 1], NULL, 10);
+        if (i < prompt_len) {
+            tokens[i] = strtol(argv[first_token + i], NULL, 10);
         } else {
             tokens[i] = GPT2_EOT;
         }
     }
 
-    for (int t = argc - 1; t < n; t++) {
+    for (int t = prompt_len; t < n; t++) {
         gpt2_forward(&model, tokens, 1, t);
         float* probs = model.acts.probs + (t-1) * model.config.vocab_size;
         int next_token = sample_mult(probs, model.config.vocab_size);
